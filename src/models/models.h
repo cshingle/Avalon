@@ -8,6 +8,7 @@
 #include <cmath>
 #include <functional>
 #include <map>
+#include <tuple>
 
 class llama_memory_hybrid_idx_context;
 
@@ -2687,6 +2688,31 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * cur,
                             int   il);
 
+        // one slice of a prompt batch's tokens through the gated delta net (LLAMA_GDN_SLICES): the slice's tokens (0: the
+        // whole ubatch), whether it is the first (the states come from the cache) and the last (the states go to it), and
+        // the delta rule's state between two slices
+        ggml_tensor * build_layer_attn_linear_part(
+             llm_graph_input_rs * inp,
+                    ggml_tensor * cur,
+                            int   il);
+        // the views of a host input (the dense KQ mask, the pool mask, the tail) made once per graph and shared by the QSA
+        // layers: the scheduler gives each distinct view of a host input a device copy of its own, allocated from the start
+        // of the graph to its layer (two slots: 12 x 596 + 12 x 257 MiB at 9536 tokens, Avalon#66; one slot: the tail, 337 MiB
+        // at 32768 tokens)
+        std::map<std::tuple<const ggml_tensor *, int64_t, int64_t>, ggml_tensor *> inp_views;
+        ggml_tensor * inp_view(ggml_tensor * t, int64_t t0, int64_t n_t, const std::function<ggml_tensor *()> & make) {
+            ggml_tensor *& v = inp_views[{t, t0, n_t}];
+            if (!v) {
+                v = make();
+            }
+            return v;
+        }
+        int64_t       gdn_nt        = 0;
+        bool          gdn_first     = true;
+        bool          gdn_last      = true;
+        ggml_tensor * gdn_state_in  = nullptr;
+        ggml_tensor * gdn_state_out = nullptr;
+
         ggml_tensor * build_layer_ffn(
                     ggml_tensor * cur,
                             int   il);
@@ -2707,7 +2733,8 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * x,
                         int64_t   state_cols,
                         int64_t   channels,
-                            int   il);
+                            int   il,
+                           bool   from_slot0 = false);
 
         ggml_tensor * build_inp_ple(
   const llama_memory_hybrid_idx_context * mctx_hyb, bool host = false);
