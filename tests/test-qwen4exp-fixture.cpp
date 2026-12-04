@@ -10,6 +10,9 @@
 // (quantized KV dup on CPU; the q8_0 cell was fixed by b48f0d84f and promoted, case 12)
 // and #79 (check_tensors on packed views, as its own unreported bug).
 //
+// cases 16-20 cover the state surface of the hybrid memory (GDN recurrent state + QSA indexer +
+// compressed KV) that no existing test touches
+//
 // case 5 is the #89 #87 gate and needs a device boundary: a host-embedding batch over 256
 // tokens with every layer on the device must not abort in ggml_backend_sched_split_graph.
 // before the split-dependency fix (4bc34577f, PR #90) it aborted at the ggml.c view size
@@ -55,8 +58,214 @@ static std::vector<std::string> invalid_data_names(const std::string & path) {
     return names;
 }
 
+static std::vector<float> logits_last(llama_context * ctx) {
+    const float * p = llama_get_logits_ith(ctx, -1);
+    if (!p) {
+        return {};
+    }
+    const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx));
+    return std::vector<float>(p, p + llama_vocab_n_tokens(vocab));
+}
+
+static llama_batch make_batch(const std::vector<llama_token> & tokens, llama_pos pos0, llama_seq_id sid,
+                              const std::vector<int> & logit_at) {
+    llama_batch b = llama_batch_init((int) tokens.size(), 0, 1);
+    for (size_t i = 0; i < tokens.size(); i++) {
+        b.token[i] = tokens[i];
+        b.pos[i]   = pos0 + (llama_pos) i;
+        b.n_seq_id[i] = 1;
+        b.seq_id[i][0] = sid;
+    }
+    for (int j : logit_at) {
+        b.logits[j] = 1;
+    }
+    b.n_tokens = (int) tokens.size();
+    return b;
+}
+
+static bool abort_now(void *) {
+    return true;
+}
+
+static const char * session_path() {
+    static std::string p = (std::filesystem::temp_directory_path() / "avalon-fixture-session.bin").string();
+    return p.c_str();
+}
+
+// cases 14-18: the state/rollback surface of the hybrid memory (GDN recurrent state + QSA indexer
+// + compressed full-attention KV). no existing test covers this memory class at all:
+// test-save-load-state runs unified-KV toy models at 1-token decode, the server checkpoint tests
+// that failed #63 sit above the API. comparisons are bitwise: CPU determinism is pinned via
+// n_threads and proven by case 13
+static int run_state_case(llama_model * model, int case_no) {
+    llama_context_params cparams = llama_context_default_params();
+    cparams.n_ctx     = 4096;
+    cparams.n_seq_max = case_no == 19 ? 2 : 1;
+    cparams.n_batch   = 4096;
+    cparams.n_ubatch  = 512;
+    cparams.n_threads = 4;
+    if (case_no == 20) {
+        cparams.abort_callback = abort_now;
+    }
+    llama_context * ctx = llama_init_from_model(model, cparams);
+    if (!ctx) {
+        fprintf(stderr, "fixture: context init failed\n");
+        return 1;
+    }
+
+    std::vector<llama_token> toks(300);
+    for (int i = 0; i < 300; i++) {
+        toks[i] = 100 + (i % 200);
+    }
+    int fail = 0;
+
+    if (case_no == 16) {
+        // save/restore mid-session: after restoring, replaying the same continuation must
+        // reproduce the logits bitwise (#63's drift class, at the API level)
+        std::vector<uint8_t> state;
+        std::vector<float> a, c;
+        llama_batch b0 = make_batch(toks, 0, 0, { 299 });
+        int rc = llama_decode(ctx, b0);
+        llama_batch_free(b0);
+        if (rc == 0) {
+            size_t sz = llama_state_get_size(ctx);
+            state.resize(sz);
+            if (sz == 0 || llama_state_get_data(ctx, state.data(), sz) != sz) {
+                rc = 2;
+            }
+        }
+        std::vector<llama_token> cont = { 150, 151, 152, 153 };
+        if (rc == 0) {
+            llama_batch b = make_batch(cont, 300, 0, { 3 });
+            rc = llama_decode(ctx, b);
+            llama_batch_free(b);
+            a = logits_last(ctx);
+        }
+        if (rc == 0 && llama_state_set_data(ctx, state.data(), state.size()) != state.size()) {
+            rc = 2;
+        }
+        if (rc == 0) {
+            llama_batch b = make_batch(cont, 300, 0, { 3 });
+            rc = llama_decode(ctx, b);
+            llama_batch_free(b);
+            c = logits_last(ctx);
+        }
+        fail = rc != 0 || a.empty() || a != c;
+    } else if (case_no == 17) {
+        // session file roundtrip into a fresh context: the server checkpoint path, at the API
+        llama_batch b0 = make_batch(toks, 0, 0, { 299 });
+        int rc = llama_decode(ctx, b0);
+        llama_batch_free(b0);
+        bool saved = rc == 0 && llama_state_save_file(ctx, session_path(), toks.data(), toks.size());
+        std::vector<float> a = logits_last(ctx);
+        std::vector<llama_token> toks2(1024);
+        size_t n_loaded = 0;
+        llama_context * ctx2 = saved ? llama_init_from_model(model, cparams) : nullptr;
+        bool loaded = ctx2 && llama_state_load_file(ctx2, session_path(), toks2.data(), toks2.size(), &n_loaded);
+        std::vector<float> c;
+        if (loaded) {
+            llama_batch b = make_batch({ 150, 151, 152, 153 }, 300, 0, { 3 });
+            rc = llama_decode(ctx2, b);
+            llama_batch_free(b);
+            c = logits_last(ctx2);
+        }
+        // the reference continuation runs on the original ctx for comparison
+        if (rc == 0) {
+            llama_batch b = make_batch({ 150, 151, 152, 153 }, 300, 0, { 3 });
+            rc = llama_decode(ctx, b);
+            llama_batch_free(b);
+            a = logits_last(ctx);
+        }
+        std::error_code ec;
+        std::filesystem::remove(session_path(), ec);
+        if (ctx2) {
+            llama_free(ctx2);
+        }
+        fail = rc != 0 || !saved || !loaded || n_loaded != toks.size() || a.empty() || a != c;
+    } else if (case_no == 18) {
+        // snapshot mid-prefill: the decode leaves a copy of the sequence state before pos 150;
+        // restoring it into a fresh context and replaying tokens 150-299 must reproduce the
+        // final logits bitwise (the rollback copy path for recurrent state)
+        const llama_pos snap = 150;
+        llama_set_seq_snapshots(ctx, 0, &snap, 1, LLAMA_STATE_SEQ_FLAGS_NONE);
+        llama_batch b0 = make_batch(toks, 0, 0, { 299 });
+        int rc = llama_decode(ctx, b0);
+        llama_batch_free(b0);
+        std::vector<float> ref = logits_last(ctx);
+        size_t sz = llama_get_seq_snapshot(ctx, 0, snap, nullptr, 0);
+        std::vector<uint8_t> buf(sz);
+        size_t got = sz ? llama_get_seq_snapshot(ctx, 0, snap, buf.data(), sz) : 0;
+        llama_context * ctx2 = rc == 0 && got ? llama_init_from_model(model, cparams) : nullptr;
+        size_t set = ctx2 ? llama_state_seq_set_data_ext(ctx2, buf.data(), sz, 0, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
+        std::vector<float> a;
+        if (set) {
+            std::vector<llama_token> replay(toks.begin() + snap, toks.end());
+            llama_batch b = make_batch(replay, snap, 0, { (int) replay.size() - 1 });
+            rc = llama_decode(ctx2, b);
+            llama_batch_free(b);
+            a = logits_last(ctx2);
+        }
+        if (ctx2) {
+            llama_free(ctx2);
+        }
+        fail = rc != 0 || !got || !set || ref.empty() || ref != a;
+    } else if (case_no == 19) {
+        // two sequences share the hybrid memory: a mixed prefill batch, then a mixed decode
+        // batch; catches slot/allocation bugs in the recurrent/indexer state (server shape)
+        std::vector<llama_token> t0(120), t1(100);
+        for (int i = 0; i < 120; i++) t0[i] = 100 + (i % 200);
+        for (int i = 0; i < 100; i++) t1[i] = 120 + (i % 150);
+        llama_batch b = llama_batch_init(220, 0, 2);
+        for (int i = 0; i < 120; i++) {
+            b.token[i] = t0[i];
+            b.pos[i]   = i;
+            b.n_seq_id[i] = 1;
+            b.seq_id[i][0] = 0;
+            b.logits[i] = (i == 119);
+        }
+        for (int i = 0; i < 100; i++) {
+            b.token[120 + i] = t1[i];
+            b.pos[120 + i]   = i;
+            b.n_seq_id[120 + i] = 1;
+            b.seq_id[120 + i][0] = 1;
+            b.logits[120 + i] = (i == 99);
+        }
+        b.n_tokens = 220;
+        int rc = llama_decode(ctx, b);
+        llama_batch_free(b);
+        llama_batch b2 = llama_batch_init(2, 0, 2);
+        b2.token[0] = 150; b2.pos[0] = 120; b2.n_seq_id[0] = 1; b2.seq_id[0][0] = 0; b2.logits[0] = 1;
+        b2.token[1] = 151; b2.pos[1] = 100; b2.n_seq_id[1] = 1; b2.seq_id[1][0] = 1; b2.logits[1] = 1;
+        b2.n_tokens = 2;
+        rc = rc == 0 ? llama_decode(ctx, b2) : rc;
+        llama_batch_free(b2);
+        bool have_rows = llama_get_logits_ith(ctx, 0) && llama_get_logits_ith(ctx, 1);
+        fail = rc != 0 || !have_rows;
+    } else if (case_no == 20) {
+        // abort mid-prefill: the decode reports the abort (rc 2) and the context stays usable
+        // afterwards; #81's cancel-cleanup class at the API level, on the CPU graph abort path
+        llama_batch b0 = make_batch(std::vector<llama_token>(1200, 100), 0, 0, { 1199 });
+        int rc = llama_decode(ctx, b0);
+        llama_batch_free(b0);
+        bool aborted = rc == 2;
+        llama_set_abort_callback(ctx, nullptr, nullptr);
+        llama_batch b1 = make_batch(toks, 0, 0, { 299 });
+        int rc2 = llama_decode(ctx, b1);
+        llama_batch_free(b1);
+        if (rc2 == 0) {
+            llama_batch b2 = make_batch({ 150, 151, 152, 153 }, 300, 0, { 3 });
+            rc2 = llama_decode(ctx, b2);
+            llama_batch_free(b2);
+        }
+        fail = !aborted || rc2 != 0;
+    }
+
+    llama_free(ctx);
+    return fail ? 2 : 0;
+}
+
 static int run_case(const char * model_path, int case_no, const char * out_path) {
-    // cases 1-4 and 6-15 pin every tensor to the CPU and only mean something in a CPU build: with a
+    // cases 1-4 and 6-20 pin every tensor to the CPU and only mean something in a CPU build: with a
     // device present the scheduler still ping-pongs nodes across devices at -ngl 0 (observed: 130
     // splits, the hc_init view crosses one, aborting before PR #90 landed). case 5 is the device-boundary
     // case (#89's shape) and needs the GPU. exit 3 = skip for the wrong device setup, never a
@@ -141,6 +350,9 @@ static int run_case(const char * model_path, int case_no, const char * out_path)
                 case_no == 6 ? "DIRECT_IO" : "NONE");
         llama_model_free(model);
         return 2;
+    }
+    if (case_no >= 16) {
+        return run_state_case(model, case_no);
     }
 
     const int64_t n_embd = llama_model_n_embd(model);
@@ -273,6 +485,11 @@ static const char * case_name(int c) {
         case 13: return "greedy logits identical across two processes (determinism)";
         case 14: return "q5_1 KV with a 2100-token prompt (#58 matrix, completes the title)";
         case 15: return "4096 tokens in a single ubatch at the n_ubatch cap (#70 shape)";
+        case 16: return "state save/restore mid-session replays bitwise-identical logits";
+        case 17: return "session file save/load into a fresh context replays identical logits";
+        case 18: return "mid-prefill snapshot restored into a fresh context, replay matches bitwise (#63 shape)";
+        case 19: return "two sequences share the hybrid memory: mixed prefill and mixed decode";
+        case 20: return "abort mid-prefill reports rc 2 and the context stays usable (#81 class)";
     }
     return "?";
 }
@@ -366,7 +583,7 @@ int main(int argc, char ** argv) {
     }
     int failures = 0;
 #ifdef _WIN32
-    for (int c = 1; c <= 15; c++) {
+    for (int c = 1; c <= 20; c++) {
         printf("case %d: %s ... (no fork on windows, run --case %d separately)\n", c, case_name(c), c);
     }
     return 0;
@@ -376,7 +593,7 @@ int main(int argc, char ** argv) {
     // print as each one lands: on a ctest timeout the captured log is then a per-case time
     // ledger, and the case with no line is the one that was running
     const auto t_start = std::chrono::steady_clock::now();
-    for (int c = 1; c <= 15; c++) {
+    for (int c = 1; c <= 20; c++) {
         if (c == 13) {
             continue;  // two children, compared by the parent below
         }
@@ -395,7 +612,7 @@ int main(int argc, char ** argv) {
             continue;
         }
         if (WIFEXITED(status) && WEXITSTATUS(status) == 3) {
-            printf("case %d: %s ... skipped (wrong device setup: CPU cases 1-4 6-15, 5 needs a GPU)\n", c, case_name(c));
+            printf("case %d: %s ... skipped (wrong device setup: CPU cases 1-4 6-20, 5 needs a GPU)\n", c, case_name(c));
             continue;
         }
         bool ok = WIFEXITED(status) && WEXITSTATUS(status) == 0;
@@ -454,7 +671,7 @@ int main(int argc, char ** argv) {
         std::filesystem::remove(fb, ec);
         double dt13 = std::chrono::duration<double>(std::chrono::steady_clock::now() - t13).count();
         if (skipped) {
-            printf("case 13: %s ... skipped (wrong device setup: CPU cases 1-4 6-15, 5 needs a GPU)\n", case_name(13));
+            printf("case 13: %s ... skipped (wrong device setup: CPU cases 1-4 6-20, 5 needs a GPU)\n", case_name(13));
         } else {
             bool t13 = (WIFSIGNALED(s1) && WTERMSIG(s1) == SIGALRM) || (WIFSIGNALED(s2) && WTERMSIG(s2) == SIGALRM);
             printf("case 13: %s ... %s (%.1f s)\n", case_name(13), t13 ? "FAIL (a child hit the per-case alarm)" : (det_ok ? "ok" : "FAIL"), dt13);
