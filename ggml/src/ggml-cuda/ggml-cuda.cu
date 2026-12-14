@@ -3301,6 +3301,11 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         dst_slice.nb[2]  = dst_slice.ne[1] * dst_slice.nb[1];
         dst_slice.nb[3]  = dst_slice.ne[2] * dst_slice.nb[2];
         dst_slice.data   = dst_data_cur;
+        // MMQ reads its operands from dst (ggml_cuda_mmq_scratch_size): an expert's slice under MMQ's batch limit while
+        // the node's tokens are over it (Volta: cuBLAS from 64 tokens, #158) dereferenced a null src[0]
+        dst_slice.op     = GGML_OP_MUL_MAT;
+        dst_slice.src[0] = &src0_slice;
+        dst_slice.src[1] = &src1_slice;
 
         ggml_cuda_mul_mat(ctx, &src0_slice, &src1_slice, &dst_slice);
         CUDA_CHECK(cudaGetLastError());
@@ -5923,7 +5928,11 @@ static int ggml_cuda_hc_upmix_match(const ggml_backend_cuda_context * cuda_ctx, 
     const char * a0 = (const char *) pre->data, * a1 = a0 + ggml_nbytes(pre);
     const char * b0 = (const char *) xn->data,  * b1 = b0 + ggml_cuda_nbytes_own(xn);
     const char * c0 = (const char *) lo->data,  * c1 = c0 + ggml_nbytes(lo);
-    return ggml_can_fuse_subgraph_ext(cgraph, nodes, n, ops, &k, 1) && !(a0 < b1 && b0 < a1) && !(a0 < c1 && c0 < a1) ? k : -1;
+    // the weight too: a copy of a weight left on the host (-ngl 0, the product offloaded) is a split input, dead for
+    // ggml-alloc after the product, and the mix may take its memory (ggml_cuda_add_mmq_scratch keeps it alive)
+    const char * d0 = (const char *) node->src[0]->data, * d1 = d0 + ggml_nbytes(node->src[0]);
+    return ggml_can_fuse_subgraph_ext(cgraph, nodes, n, ops, &k, 1) && !(a0 < b1 && b0 < a1) && !(a0 < c1 && c0 < a1) &&
+           !(a0 < d1 && d0 < a1) ? k : -1;
 }
 
 // the normalized streams of a hyper-connection read (mul, [n_embd, hc, T]) not written at all (GGML_CUDA_HC_XN_LAZY=0:
@@ -9653,11 +9662,33 @@ static void ggml_cuda_add_mmq_scratch(ggml_backend_cuda_context * cuda_ctx, ggml
         cuda_ctx->mmq_carry_scratch = nullptr;
     }
     // the scratch of an unwritten hc gate is read by the kernel while it writes the mix: alive until the mix
+    // so is the gate's weight when it is not a resident weight: the copy of a weight left on the host (-ngl 0 or --fit
+    // keeping layers on the CPU, the product offloaded) is a split input that ggml-alloc frees after the product, and the
+    // mix was placed over it (#70: Qwen4-35B-A3B, -ngl 0, a ubatch of 9 212 tokens, the answer '3333...')
     for (int i = 0; i < cgraph->n_nodes; i++) {
         ggml_tensor * node = cgraph->nodes[i];
-        if (node->op == GGML_OP_MUL_MAT && (node->flags & GGML_TENSOR_FLAG_ELIDED) && node->src[GGML_SCHED_SCRATCH_SRC] != nullptr) {
+        if (node->op != GGML_OP_MUL_MAT) {
+            continue;
+        }
+        if ((node->flags & GGML_TENSOR_FLAG_ELIDED) && node->src[GGML_SCHED_SCRATCH_SRC] != nullptr) {
             if (ggml_tensor * pre = ggml_cuda_hc_gate_unwritten(cuda_ctx, cgraph, i)) {
                 params->add_alloc_dep(params->user_data, node->src[GGML_SCHED_SCRATCH_SRC], pre);
+            }
+        }
+        // and so is lo when no node of this graph writes it (the down computed on the CPU, or in an earlier split): an input
+        // of the split, dead after the product too (the run-time test refused the kernel at the last layer, and the gate
+        // was computed after all outside the compute buffer)
+        if (ggml_tensor * pre = ggml_cuda_hc_gate_planned(cuda_ctx, cgraph, i)) {
+            ggml_tensor * w = node->src[0], * lo = node->src[1];
+            if (!(w->buffer && ggml_backend_buffer_get_usage(w->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS)) {
+                params->add_alloc_dep(params->user_data, w, pre);
+            }
+            bool lo_in = false;
+            for (int j = i - 1; !lo_in && j >= 0; j--) {
+                lo_in = cgraph->nodes[j] == (lo->view_src ? lo->view_src : lo);
+            }
+            if (!lo_in) {
+                params->add_alloc_dep(params->user_data, lo, pre);
             }
         }
     }

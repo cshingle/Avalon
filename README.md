@@ -203,14 +203,14 @@ curl -fsSL https://raw.githubusercontent.com/freriadoc/Avalon/main/install.sh | 
 ```
 
 The installer checks the machine (Linux, AVX2, ROCm 10.x or 7.x, an RDNA3 GPU, or RDNA4: reported working on a Radeon AI PRO
-R9700, not measured here; 16 GB of RAM or more, ~98 GiB of disk), builds
+R9700, or RDNA2: reported working on an RX 6800 XT, both not measured here; 16 GB of RAM or more, ~98 GiB of disk), builds
 `llama-server` for the detected GPU, asks which model to install, downloads it with its MTP head (resumable), verifies
 every file against its SHA-256 on Hugging Face and installs an `avalon-server` launcher in `~/.local/bin` with the
 command of [Run](#run). Two models: **Qwen3.8-Flash-Next** (~89 GiB, the reference) and
 **[Qwen4-35B-A3B](#qwen4-35b-a3b)** (~39 GiB, with ggml-org's MTP head, measured with 64 GB of RAM). Each gets its own
 launcher, `avalon-server-qwen3.8` and `avalon-server-qwen4`; `avalon-server` starts the one installed last. Settings
 (environment): `AVALON_MODEL=qwen3.8` or `qwen4` (no question asked), `AVALON_DIR`, `MODEL_DIR`, `BIN_DIR`,
-`AMDGPU_TARGETS`, `SKIP_MODEL=1` (build only), `FORCE=1`, `AVALON_TUNE=1` (below), `AVALON_DRAFT_VOCAB`, `AVALON_HRX=1` (below); see the top
+`AMDGPU_TARGETS`, `SKIP_MODEL=1` (build only), `FORCE=1`, `AVALON_TUNE=1` (below), `AVALON_DRAFT_VOCAB`, `AVALON_HC_BF16=1` ([Qwen4](#qwen4-35b-a3b)), `AVALON_HRX=1` (below); see the top
 of `install.sh`.
 
 MTP draft vocabulary: the draft proposes only the tokens of a list, its LM head cut to them at load
@@ -252,7 +252,7 @@ On the RX 7900 XT (Nov 24, 256k context, MTP): prefill at 32k / 131k 3,225 / 3,3
 2,740 – 3,290 t/s); the same generation (replay at a fixed text: step 19.61 against 19.60 ms, 8 runs each); no crash
 or hang in 14 servers and 24 replays.
 
-ROCm 10.2 needs no root: AMD's archive unpacked anywhere (gfx110X is RDNA3; RDNA4 takes `gfx120X-all`), the Linux
+ROCm 10.2 needs no root: AMD's archive unpacked anywhere (gfx110X is RDNA3; RDNA4 takes `gfx120X-all`, RDNA2 `gfx103X-all`), the Linux
 kernel's own `amdgpu` driver is enough.
 
 ```bash
@@ -384,6 +384,14 @@ IQ5_K, IQ5_K / IQ6_K on the edge layers) is closer to BF16 than Strata's Balance
 | Unsloth UD-Q4_K_XL | 5.32 | 91.27 % | 0.0723 | 1.31 |
 | ggml-org Q4_K | 4.50 | 90.67 % | 0.0917 | 1.57 |
 
+**Hyper-connection FFN weights in Q8_0 (Dec 14).** The published GGUF had its 120 `hc_ffn_*` tensors in BF16 (the
+attention side's are Q8_0); they are now Q8_0 too, read at every token by every layer:
+[bilboquet](https://github.com/bilboquet) and [valantur](https://github.com/valantur) measured it in
+[#148](https://github.com/freriadoc/Avalon/issues/148): decode step −2.4 to −4.8 % on an RX 6800 XT, generation +3.0 to +5.7 % on an RX 7800 XT; −1.5 % of step on our RX 7900 XT.
+The cost, against BF16 with the experts on the CPU (deterministic): mean KL +0.0027 (0.0591 → 0.0618 on 23 × 1,000
+tokens, 0.0660 → 0.0687 on Strata's set), top-1 −0.2 point, KL p99 unchanged. `AVALON_HC_BF16=1` at install takes the
+BF16 ones (`hc-bf16/` in the repository). Thank you, bilboquet and valantur.
+
 **Language fix (option).** Qwen4 sometimes drifts into Chinese characters when it answers in another language.
 [LPFchan's LoRA](https://huggingface.co/LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA) (Apache 2.0, 18 MB, on the LM
 head only) corrects it; the installer downloads it (`SKIP_LANGFIX=1` skips it) and `AVALON_LANGFIX=1 avalon-server`
@@ -391,7 +399,7 @@ loads it (`AVALON_LANGFIX=0.5` for half its strength). Measured here: answers wi
 7 of 18 → 1 of 18 (7 languages, 3 seeds); on the quality set above, perplexity +0.9 % (+3.4 % on its docs part,
 −0.3 % on its multilingual part), so it stays off by default; generation 1.5 % slower over three answers (its text differs). Thank you, LPFchan.
 
-**Speed**, ggml-org's MTP head (Q8_0) with `--spec-draft-n-max 2` (Qwen4's head drafts 2 tokens best), greedy, 512
+**Speed**, ggml-org's MTP head (Q8_0) with `--spec-draft-n-max 2` (the installer uses 4 since Dec 14, #162), greedy, 512
 tokens after the prompt, no prompt cache, medians of 3 runs, one server per run:
 
 | machine | | short chat | 19k | 32k | 65k | 131k | 250k |
@@ -427,8 +435,8 @@ A 250k-token prompt takes 72 s with Avalon, 10.6 min with Strata Balanced.
   above). Two AMD GPUs and more than two GPUs: untested.
 - **Tuned on RDNA3 with ROCm 7.2 and 10.2.** CUDA builds and was measured on rented RTX 4090s (see
   [NVIDIA](#nvidia-cuda-one-rented-rtx-4090)); its kernels are not tuned for NVIDIA yet, and the installer is ROCm only.
-  RDNA4 runs ([reported](#reported-by-users-not-verified-here) on an R9700), not measured here; the chunked prompt GDN
-  kernel is RDNA3-only.
+  RDNA4 runs ([reported](#reported-by-users-not-verified-here) on an R9700) and so does RDNA2 (reported on an RX 6800 XT),
+  not measured here; the chunked prompt GDN kernel is RDNA3-only.
 - **Windows:** ported by [ppkrol](https://github.com/ppkrol/Avalon_windows) (HIP SDK 7.2, measured on a 7900 XTX, see
   [above](#reported-by-users-not-verified-here)) and merged here; a Windows installer is being tested.
 - **Base:** llama.cpp master up to Oct 31, 2026 (merged that day, a few commits left out for speed or overlap).
