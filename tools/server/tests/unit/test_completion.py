@@ -417,18 +417,157 @@ def test_completion_unified(n_ctx, n_slots, n_predict_vals, expected_success):
     results = parallel_function_calls(tasks)
     for res, n_predict, expect_ok in zip(results, n_predict_vals, expected_success):
         if expect_ok:
-            # the pool is aborted as a whole, so a request that fits on its own
-            # is still dropped when the slots overlap, and it says so explicitly
+            # after kill-largest, a request that fits on its own completes; one that cannot
+            # coexist with the others is rejected explicitly (see #114)
             assert res.status_code == 200 or (
                 res.status_code == 500
                 and "context size has been exceeded" in res.body["error"]["message"].lower()
             )
 
-        # note: https://github.com/ggml-org/llama.cpp/pull/18700#issuecomment-3728695581
-        if res.status_code == 200:
+            # note: https://github.com/ggml-org/llama.cpp/pull/18700#issuecomment-3728695581
+            if res.status_code == 200:
+                assert "content" in res.body
+                if "timings" in res.body:
+                    assert res.body["timings"]["predicted_n"] == n_predict
+
+
+def test_completion_unified_overrun_kills_one():
+    # two deep sessions that cannot coexist in the pool: the larger one is terminated and the
+    # other keeps its context and completes (see #114; before the fix both were killed)
+    global server
+    server.n_slots = 2
+    server.kv_unified = True
+    server.n_ctx = 256
+    server.start()
+
+    tasks = []
+    for prompt in ("A" * 100, "B" * 100):
+        tasks.append((server.make_request, ("POST", "/completion", {"prompt": prompt, "n_predict": 100})))
+
+    results = parallel_function_calls(tasks)
+
+    codes = sorted(res.status_code for res in results)
+    assert codes == [200, 400], f"expected one survivor and one killed, got {codes}"
+
+    killed = [res for res in results if res.status_code == 400][0]
+    assert "context size has been exceeded" in killed.body["error"]["message"].lower()
+
+
+def test_completion_unified_overrun_kills_one_four_slots():
+    # same as above with 4 slots: prompts of distinct sizes, the total cannot coexist in the pool
+    # but the three smaller ones can - the largest sequence is the one that must be terminated
+    global server
+    server.n_slots = 4
+    server.kv_unified = True
+    server.n_ctx = 256
+    server.start()
+
+    prompts = ["A" * 20, "B" * 40, "C" * 60, "D" * 80]
+
+    tasks = []
+    for prompt in prompts:
+        tasks.append((server.make_request, ("POST", "/completion", {"prompt": prompt, "n_predict": 20})))
+
+    results = parallel_function_calls(tasks)
+
+    codes = sorted(res.status_code for res in results)
+    assert codes == [200, 200, 200, 400], f"expected exactly one killed slot, got {codes}"
+
+    # the victim is deterministic: the largest prompt is the largest sequence at the wall
+    assert results[3].status_code == 400
+    assert "context size has been exceeded" in results[3].body["error"]["message"].lower()
+
+    for res in results[:3]:
+        assert res.status_code == 200
+        assert "content" in res.body
+
+
+@pytest.mark.parametrize("n_predict,expected_codes", [
+    # 4 equal sequences of (5 + n_predict) tokens against a 256-cell pool; all sizes are tied so
+    # the id tie-break picks the victim, which is not observable from the HTTP results - only the
+    # kill count is deterministic
+    (75, [200, 200, 200, 400]),  # after one kill the survivors fit: 3 x 80 = 240 <= 256
+    (95, [200, 200, 400, 400]),  # survivors still overrun (3 x 100 = 300): the ladder sheds again
+])
+def test_completion_unified_overrun_equal_prompts(n_predict, expected_codes):
+    global server
+    server.n_slots = 4
+    server.kv_unified = True
+    server.n_ctx = 256
+    server.start()
+
+    tasks = []
+    for _ in range(4):
+        tasks.append((server.make_request, ("POST", "/completion", {"prompt": "A" * 5, "n_predict": n_predict})))
+
+    results = parallel_function_calls(tasks)
+
+    codes = sorted(res.status_code for res in results)
+    assert codes == expected_codes, f"expected {expected_codes}, got {codes}"
+
+    for res in results:
+        if res.status_code == 400:
+            assert "context size has been exceeded" in res.body["error"]["message"].lower()
+        else:
             assert "content" in res.body
-            if "timings" in res.body:
-                assert res.body["timings"]["predicted_n"] == n_predict
+
+
+def test_completion_unified_admission_gate_blocks_oversized():
+    # the in-flight session holds 400 tokens; the second request's own prompt (150) does not
+    # fit beside it in the 512-cell pool, so it waits in the deferred queue instead of being
+    # launched into a wall. before the gate both launched, the combined growth (480 + 170)
+    # crossed the pool and the larger session was terminated
+    global server
+    server.n_slots = 2
+    server.kv_unified = True
+    server.n_ctx = 512
+    server.start()
+
+    tasks = [
+        (server.make_request, ("POST", "/completion", {"prompt": "A" * 400, "n_predict": 80})),
+        (server.make_request, ("POST", "/completion", {"prompt": "C" * 150, "n_predict": 20})),
+    ]
+
+    results = parallel_function_calls(tasks)
+
+    codes = sorted(res.status_code for res in results)
+    assert codes == [200, 200], f"expected both to complete, got {codes}"
+
+    # self-check: the large session was not truncated, so the pool math above is meaningful
+    assert results[0].body["truncated"] == False
+
+
+def test_completion_unified_killed_session_restarts_cold():
+    # the simple contract for now (see README "Unified KV pool scheduling"): a killed session
+    # errors, is not requeued, and its KV state does not survive the release - a resend of the
+    # victim's prompt must run, but it re-prefills from scratch (cache_n = 0). a later pass may
+    # add resume-from-cache; that would deliberately change this test
+    global server
+    server.n_slots = 2
+    server.kv_unified = True
+    server.n_ctx = 256
+    server.start()
+
+    tasks = [
+        (server.make_request, ("POST", "/completion", {"prompt": "A" * 100, "n_predict": 100})),
+        (server.make_request, ("POST", "/completion", {"prompt": "B" * 100, "n_predict": 100})),
+    ]
+
+    results = parallel_function_calls(tasks)
+
+    codes = sorted(res.status_code for res in results)
+    assert codes == [200, 400], f"expected one kill, got {codes}"
+
+    victim_prompt = "A" * 100 if results[0].status_code == 400 else "B" * 100
+
+    # warm-up launch: flushes cache_idle_slots saving for every idle slot, including the victim's
+    warm = server.make_request("POST", "/completion", {"prompt": "x", "n_predict": 4})
+    assert warm.status_code == 200
+
+    resend = server.make_request("POST", "/completion", {"prompt": victim_prompt, "n_predict": 8})
+    assert resend.status_code == 200
+    assert "content" in resend.body
+    assert resend.body["timings"]["cache_n"] == 0
 
 
 @pytest.mark.parametrize(

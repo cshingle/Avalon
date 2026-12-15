@@ -230,6 +230,15 @@ struct server_batch {
         return !embd.empty();
     }
 
+    // drop a slot's entries at positions >= from_pos (earlier entries are already committed)
+    void remove_slot(int32_t id_slot, size_t from_pos) {
+        size_t i = 0;
+        auto it = std::remove_if(tokens.begin(), tokens.end(), [&](const token & t) {
+            return i++ >= from_pos && t.id_slot == id_slot;
+        });
+        tokens.erase(it, tokens.end());
+    }
+
     void clear() {
         tokens.clear();
         embd.clear();
@@ -350,7 +359,7 @@ struct server_slot {
 
     server_prompt prompt;
 
-    bool prompt_save(server_prompt_cache & prompt_cache) const {
+    bool prompt_save(server_prompt_cache & prompt_cache, const std::vector<const server_tokens *> & pins = {}) const {
         if (prompt.tokens.size() == 0) {
             return false;
         }
@@ -360,10 +369,14 @@ struct server_slot {
 
         const size_t cur_size = cur_size_tgt + cur_size_dft;
 
+        // note: no zero-size guard - the idle-save path can reach here for a released seq (killed
+        // session), caching tokens with an empty state; loads miss so it is harmless today, add a
+        // guard together with [TAG_KILL_RESUME]
+
         SRV_TRC(" - saving prompt with length %d, total state size = %.3f MiB (draft: %.3f MiB)\n",
                 (int) prompt.tokens.size(), cur_size / (1024.0 * 1024.0), cur_size_dft / (1024.0 * 1024.0));
 
-        auto * cur = prompt_cache.alloc(prompt, cur_size_tgt, cur_size_dft);
+        auto * cur = prompt_cache.alloc(prompt, cur_size_tgt, cur_size_dft, pins);
         if (cur == nullptr) {
             return false;
         }
@@ -1120,6 +1133,9 @@ private:
     int slots_n_diff = 0; // env: LLAMA_SERVER_SLOTS_N_DIFF
 
     int n_empty_consecutive = 0;
+
+    // throttle the admission-gate warning: logged once per task id, not once per retry pass
+    int id_last_gate_defer = -1;
 
     std::unique_ptr<server_prompt_cache> prompt_cache;
 
@@ -1957,7 +1973,7 @@ private:
 
                 const int64_t t_start = ggml_time_us();
 
-                ret->prompt_save(*prompt_cache);
+                ret->prompt_save(*prompt_cache, prompt_cache_pins());
 
                 if (!ret->prompt_load(*prompt_cache, task.tokens)) {
                     ret->prompt_clear();
@@ -1977,6 +1993,57 @@ private:
     //       - smarter decision which slot to clear (LRU or longest prompt?)
     //       - move slot to level 2 cache instead of removing?
     //       - instead of purging, try to store and resume later?
+    // cache entries that are a prefix of a prompt held by a processing or idle-cached slot are pinned against
+    // eviction: losing one mid-session forces a full re-prefill on the session's next request (see #114)
+    std::vector<const server_tokens *> prompt_cache_pins() const {
+        std::vector<const server_tokens *> pins;
+
+        for (const auto & slot : slots) {
+            if (slot.task) {
+                pins.push_back(&slot.task->tokens);
+            }
+
+            if (slot.prompt.n_tokens() > 0) {
+                pins.push_back(&slot.prompt.tokens);
+            }
+        }
+
+        return pins;
+    }
+
+    // gate new launches against the unified pool (#114): a task whose own context does not fit
+    // the remaining cells waits in the deferred queue instead of being launched into a wall.
+    // idle slots count as free: their cells are saved and cleared at launch, or reclaimed by the
+    // try_clear_idle_slots() leg of the decode failure ladder.
+    // gaps left for a later pass:
+    //  - reserves the incoming prompt only: future growth of processing slots is not reserved,
+    //    so a wall can still form mid-generation; kill-largest is the backstop
+    //  - the draft (MTP) context's memory is not counted
+    //  - a soft free-cell watermark (cf. upstream #31740) could defer tasks before the wall, not just at it
+    bool incoming_fits_pool(const server_task & task) const {
+        if (!params_base.kv_unified) {
+            return true;
+        }
+
+        int64_t n_want = task.n_tokens();
+
+        if (task.is_parent()) {
+            for (const auto & child : task.child_tasks) {
+                n_want += child.n_tokens();
+            }
+        }
+
+        int64_t used = 0;
+
+        for (const auto & slot : slots) {
+            if (slot.is_processing() && slot.task) {
+                used += std::max(slot.prompt.tokens.size(), (size_t) slot.task->n_tokens());
+            }
+        }
+
+        return used + n_want <= (int64_t) llama_n_ctx(ctx_tgt);
+    }
+
     bool try_clear_idle_slots() {
         bool res = false;
 
@@ -3053,6 +3120,17 @@ private:
                         break;
                     }
 
+                    if (!incoming_fits_pool(task)) {
+                        // rotating the deferred queue gives the next task a chance (no head-of-line blocking)
+                        if (id_last_gate_defer != id_task) {
+                            SRV_WRN("not enough room in the KV pool for the task context, defer task, id_task = %d\n", id_task);
+                            id_last_gate_defer = id_task;
+                        }
+
+                        queue_tasks.defer(std::move(task));
+                        break;
+                    }
+
                     if (task.is_parent()) {
                         // try getting free slots for all child tasks
                         size_t n_child_tasks = task.child_tasks.size();
@@ -3076,7 +3154,7 @@ private:
                             if (!slot.is_processing()) {
                                 SLT_TRC(slot, "%s", "saving idle slot to prompt cache\n");
 
-                                if (slot.prompt_save(*prompt_cache)) {
+                                if (slot.prompt_save(*prompt_cache, prompt_cache_pins())) {
                                     SLT_DBG(slot, "%s", "__TEST_TAG_CACHE_IDLE_SLOT__\n");
                                     prompt_cache->update();
                                 }
@@ -4617,8 +4695,41 @@ private:
                 std::string err;
 
                 if (n_batch == 1 && ret == 1) {
-                    // TODO: try to terminate only the largest active slot/sequence and continue with the rest
-                    //       need to remove the tokens from the current batch too
+                    // terminate the largest processing slot and keep the rest running: release() returns the
+                    // slot's cells to the pool, remove_slot drops its uncommitted entries from the batch.
+                    // no requeue: part of the answer may be sent already, and unlike a new task (see
+                    // incoming_fits_pool) a victim that proved it does not fit must error, not wait.
+                    // TODO: prompt_save the victim before release so its resend can load from the prompt
+                    //       cache instead of re-prefilling from zero [TAG_KILL_RESUME]
+                    server_slot * victim = nullptr;
+                    size_t          n_max = 0;
+
+                    for (auto & slot : slots) {
+                        if (!slot.is_processing() || !slot.task) {
+                            continue;
+                        }
+
+                        // largest current sequence frees the most cells; ties break on slot id for
+                        // determinism only - ids are recycled, so the highest id is not reliably newest
+                        if (!victim || slot.prompt.tokens.size() >= n_max) {
+                            victim = &slot;
+                            n_max = slot.prompt.tokens.size();
+                        }
+                    }
+
+                    if (victim) {
+                        SLT_ERR(*victim, "%s", "context size has been exceeded, the slot is terminated");
+                        send_error(*victim, "Context size has been exceeded.", ERROR_TYPE_EXCEED_CONTEXT_SIZE);
+                        batch.remove_slot(victim->id, off);
+                        victim->release();
+
+                        n_batch = llama_n_batch(ctx_tgt);
+
+                        SRV_WRN("terminated the largest slot on KV exhaustion, id = %d, n_tokens = %zu, off = %d, retrying without it\n", victim->id, n_max, off);
+
+                        return false;
+                    }
+
                     err = "Context size has been exceeded.";
                 }
 

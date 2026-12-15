@@ -334,6 +334,19 @@ services:
       LLAMA_ARG_PORT: 8080
 ```
 
+### Unified KV pool scheduling
+
+With --kv-unified all slots share one pre-reserved KV pool. When demand exceeds the pool, the server
+avoids aborting the whole batch (#113, #114):
+
+- Admission: a new task launches only if its own prompt fits beside the sequences of all processing
+  slots. Otherwise it waits in the deferred queue until room frees; the next queued task is still
+  tried, so an oversized task does not block smaller ones. Clients see latency, not an error.
+- Mid-generation: if processing sequences exhaust the pool, only the largest sequence is terminated
+  with a 400 ("Context size has been exceeded.") and the others keep running.
+- A terminated session is not requeued and its KV state is not saved: the client must resend, and the
+  resend re-prefills from scratch. Resume from the prompt cache is possible as a later improvement.
+
 ### Multimodal support
 
 Multimodal support was added in [#12898](https://github.com/ggml-org/llama.cpp/pull/12898) and is currently an experimental feature.

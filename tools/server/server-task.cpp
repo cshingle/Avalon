@@ -1891,7 +1891,7 @@ size_t server_prompt_cache::n_tokens() const {
     return res;
 }
 
-server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & prompt, size_t state_size_tgt, size_t state_size_dft) {
+server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & prompt, size_t state_size_tgt, size_t state_size_dft, const std::vector<const server_tokens *> & pins) {
     // first check if the current state is contained fully in the cache
     for (auto it = states.begin(); it != states.end(); ++it) {
         const int cur_lcp_len = it->prompt.tokens.get_common_prefix(prompt.tokens);
@@ -1933,10 +1933,35 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     if (limit_size > 0) {
         // make room before allocating the new vectors to avoid breaching the limit
         while (!states.empty() && size() + state_size_new > limit_size) {
-            SRV_WRN(" - making room for prompt cache entry, removing oldest entry (size = %.3f MiB)\n",
-                    states.front().size() / (1024.0 * 1024.0));
+            // evict a cold entry; entries that are a prefix of a prompt in flight are pinned (see #114)
+            auto victim = states.end();
 
-            states.pop_front();
+            for (auto it = states.begin(); it != states.end(); ++it) {
+                bool pinned = false;
+
+                for (const auto * pin : pins) {
+                    if (pin->get_common_prefix(it->prompt.tokens) == (int) it->prompt.tokens.size()) {
+                        pinned = true;
+                        break;
+                    }
+                }
+
+                if (!pinned) {
+                    victim = it;
+                    break;
+                }
+            }
+
+            if (victim == states.end()) {
+                // everything pinned: sacrifice the oldest to keep the limit. a later pass could
+                // reject the new entry instead, so in-flight sessions never lose their cache
+                victim = states.begin();
+            }
+
+            SRV_WRN(" - making room for prompt cache entry, removing entry (size = %.3f MiB%s)\n",
+                    victim->size() / (1024.0 * 1024.0), victim == states.begin() ? "" : " (pinned entries skipped)");
+
+            states.erase(victim);
         }
     }
 
