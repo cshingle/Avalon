@@ -4100,7 +4100,12 @@ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggm
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
 #if defined(GGML_USE_HIP)
-    if (cuda_ctx->split_wait_queued &&
+    // a D2H DMA on a busy compute stream runs at ~30 MB/s under HRX, so the prompt-end readback burst (72 x 3 MiB
+    // into pinned host) costs ~2.8 s per 16k prompt there. the copy kernel writes the pinned destination at the
+    // rate stock's DMA gets. a pageable destination still falls to the DMA below.
+    static const bool hrx_get_kernel = ggml_cuda_runtime_is_hrx() &&
+        getenv("GGML_CUDA_HRX_GET_KERNEL") && atoi(getenv("GGML_CUDA_HRX_GET_KERNEL")) != 0;
+    if ((cuda_ctx->split_wait_queued || hrx_get_kernel) &&
         ggml_cuda_host_copy_by_kernel(data, (const char *) tensor->data + offset, size, true, cuda_ctx->stream())) {
         return;
     }
