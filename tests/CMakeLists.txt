@@ -193,6 +193,12 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
 
     llama_build(test-gbnf-validator.cpp LINK llama)
 
+    if (GGML_HIP)
+        # the readback route under HRX, needs a device: not in the main label, so CI does not run it
+        llama_build(test-hrx-readback.cpp LINK ggml)
+        llama_test(test-hrx-readback LABEL device)
+    endif()
+
     # build test-tokenizer-1-bpe target once and add many tests
     llama_build(test-tokenizer-1-bpe.cpp)
 
