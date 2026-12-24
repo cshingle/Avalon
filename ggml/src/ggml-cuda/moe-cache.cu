@@ -4,6 +4,24 @@
 
 #include "moe-cache.cuh"
 
+#if defined(_MSC_VER) && !defined(__clang__) && !defined(GGML_USE_HIP)
+// MSVC host compiler has no GCC __atomic builtins; on x86 a volatile access plus a compiler barrier is acquire/release
+#include <intrin.h>
+#define __ATOMIC_RELAXED 0
+#define __ATOMIC_ACQUIRE 2
+#define __ATOMIC_RELEASE 3
+#define __ATOMIC_ACQ_REL 4
+template <typename T> static inline T __atomic_load_n(const T * p, int) {
+    const T v = *(const volatile T *) p; _ReadWriteBarrier(); return v;
+}
+template <typename T, typename V> static inline void __atomic_store_n(T * p, V v, int) {
+    _ReadWriteBarrier(); *(volatile T *) p = (T) v; _ReadWriteBarrier();
+}
+static inline int __atomic_add_fetch(int * p, int v, int) {
+    return _InterlockedExchangeAdd((volatile long *) p, v) + v;
+}
+#endif
+
 #if defined(GGML_USE_MUSA)
 
 extern "C" size_t ggml_moe_cache_trim(int device) {
@@ -4019,8 +4037,17 @@ static bool moe_arena_load_impl(const moe_cache_device & d, moe_expert_arena & a
         if (f == d.arena_files.begin() || a + n[r] > (--f)->end) {
             static std::atomic<int> logged{0};
             if (logged.fetch_add(1) < 4) {
-                GGML_LOG_WARN("[moe-cache] arena: read of %p (%zu bytes) failed: in no model file opened with O_DIRECT\n",
-                              (const void *) a, n[r]);
+                // the nearest file mappings: an address just past one (a file's last expert) or far from all (an expert id
+                // out of range, a NaN router) tell two different stories
+                const auto nx = std::upper_bound(d.arena_files.begin(), d.arena_files.end(), a,
+                                                 [](uintptr_t x, const moe_cache_device::arena_file & y) { return x < y.start; });
+                const auto * lo = nx != d.arena_files.begin() ? &*(nx - 1) : nullptr;
+                const auto * hi = nx != d.arena_files.end() ? &*nx : nullptr;
+                GGML_LOG_WARN("[moe-cache] arena: read of %p (%zu bytes, role %d of %d) failed: in no model file opened with "
+                              "O_DIRECT (%zu files; below: %p-%p, %+lld bytes past its end; above: %p)\n",
+                              (const void *) a, n[r], r, nr, d.arena_files.size(),
+                              lo ? (const void *) lo->start : nullptr, lo ? (const void *) lo->end : nullptr,
+                              lo ? (long long) (a + n[r]) - (long long) lo->end : 0LL, hi ? (const void *) hi->start : nullptr);
             }
             return false;
         }
@@ -11096,6 +11123,14 @@ static void moe_hosted_serve_one(moe_hosted_state * st, uint32_t seq) {
     // the kernel copy)
     const uint32_t mode = __atomic_load_n(&st->h_mail->dev, __ATOMIC_RELAXED);
     st->device->moe4 = mode != 0;   // read by moe_hosted_plan and moe_hosted_admit_deferred
+    // an expert id out of range (a router fed with NaN: no expert found) would be read past the layer's weights, by the
+    // CPU (the arena's "in no model file" warning) and by the card (a page fault): stop here and say it
+    for (int r = 0; r < rows; r++) {
+        if ((uint32_t) layer->h_ids[r] >= (uint32_t) layer->gate_w->ne[2]) {
+            GGML_ABORT("[moe-cache] %s: expert id %d (row %d of %d) not in [0, %lld): the router chose no valid expert "
+                       "(NaN logits?)", layer->gate_w->name, layer->h_ids[r], r, rows, (long long) layer->gate_w->ne[2]);
+        }
+    }
     int n_cpu = moe_hosted_plan(*st, *layer, layer->h_ids, rows, layer->h_plan, cpu_rows.data(), &layer->h_flags[0], seq);
     // DIAGNOSTIC GGML_CUDA_MOE_PLAN_TAIL=0: the plan's bookkeeping right after it, before the CPU rows (as before 18 Nov.)
     static const bool tail_late = !getenv("GGML_CUDA_MOE_PLAN_TAIL") || atoi(getenv("GGML_CUDA_MOE_PLAN_TAIL")) != 0;
@@ -11824,6 +11859,37 @@ static bool moe_hosted_cost(void * session_ptr, double * copy_bytes_per_us, doub
         return false;   // no hosted block yet: the scheduler keeps its default
     }
     *copy_bytes_per_us = st->pcie_bytes_per_us;
+#if !defined(GGML_USE_HIP)
+    // NVIDIA: the prefetch reads the experts the cache holds in place and copies the others; the scheduler counts the
+    // whole tensors. With pools that can hold the model's experts (an RTX 3090 and UD-Q3_K_XL: 20 GiB of pools for 15 GiB
+    // of experts, 6 % of them copied by the prefetch), the copy is the share the pools cannot hold, at least 2 %: the
+    // prefetch then takes every block it can (twice as many rows as experts), the hosted path the smaller ones. 3090,
+    // prompts of 94 / 216 tokens: 0.217 / 0.353 s hosted, 0.166 / 0.178 prefetched. GGML_CUDA_MOE_HOSTED_RESIDENT=0: the
+    // whole tensors (before)
+    {
+        static const bool resident = !getenv("GGML_CUDA_MOE_HOSTED_RESIDENT") || atoi(getenv("GGML_CUDA_MOE_HOSTED_RESIDENT")) != 0;
+        size_t total = 0;
+        if (resident) {
+            std::lock_guard<std::mutex> ram_lock(g_ram_plan_mu);
+            total = g_ram_plan.total;
+        }
+        if (total > 0) {
+            size_t cap = 0;
+            {
+                std::lock_guard<std::mutex> lock(session->mu);
+                for (const auto & d : session->devices) {
+                    if (!d) {
+                        continue;
+                    }
+                    for (const auto & pool : d->pools) {
+                        cap += (size_t) pool->n_slots * pool->expert_size;
+                    }
+                }
+            }
+            *copy_bytes_per_us /= std::max(0.02, 1.0 - (double) cap / (double) total);
+        }
+    }
+#endif
     *fixed_us = moe_hosted_fit_fixed_us;
     *row_us = moe_hosted_fit_row_us * (st->cpu_scale.load() / moe_hosted_fit_scale) *
               (moe_split_cpu_fit_threads / std::max(1, st->n_threads));
