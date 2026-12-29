@@ -1316,6 +1316,116 @@ struct worker_session {
 
     int n_empty_consecutive = 0;
 
+    // context size of a single slot, capped by --kv-unified-per-slot and by the training context of the model
+    int n_ctx_slot(const common_params & wparams) const {
+        int res = llama_n_ctx_seq(ctx_tgt);
+
+        if (wparams.kv_unified_per_slot > 0) {
+            res = std::min(res, wparams.kv_unified_per_slot);
+        }
+
+        return std::min(res, llama_model_n_ctx_train(model_tgt));
+    }
+
+    // the worker's slots: the seq_rm kind of its contexts, the speculative decoding context, then each slot
+    // bound to this worker. flush_stats is the process's hook for the token stats of an answer that ended
+    bool init_slots(common_params & wparams, server_queue & qtasks,
+                    std::function<void(const server_slot &)> flush_stats) {
+        slots.clear();
+
+        ctx_tgt_seq_rm_type = common_context_can_seq_rm(ctx_tgt);
+        if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_NO) {
+            SRV_WRN("%s", "speculative decoding not supported by this context\n");
+        }
+
+        if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL) {
+            SRV_TRC("%s", "speculative decoding will use checkpoints\n");
+        }
+
+        // setup slots
+        SRV_INF("initializing, n_slots = %d, n_ctx_slot = %d, kv_unified = '%s'\n",
+                wparams.n_parallel, n_ctx_slot(wparams), wparams.kv_unified ? "true" : "false");
+
+        // initialize slots
+        for (int i = 0; i < wparams.n_parallel; i++) {
+            slots.emplace_back();
+        }
+
+        // try speculative decoding
+        if (ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_NO) {
+            try {
+                spec.reset(common_speculative_init(wparams.speculative, wparams.n_parallel));
+            } catch (const std::exception & e) {
+                SRV_ERR("failed to initialize speculative decoding context: %s\n", e.what());
+                if (wparams.speculative.has_synth()) {
+                    return false;
+                }
+            }
+        }
+
+        if (ctx_dft) {
+            ctx_dft_seq_rm_type = common_context_can_seq_rm(ctx_dft);
+        }
+
+        if (spec) {
+            SRV_TRC("%s", "speculative decoding context initialized\n");
+        } else {
+            spec_init.reset();
+            ctx_dft   = nullptr;
+            model_dft = nullptr;
+        }
+
+        if (!spec && wparams.speculative.has_synth()) {
+            SRV_ERR("%s", "synthetic acceptance requires an initialized speculative decoding context\n");
+            return false;
+        }
+
+        for (int i = 0; i < wparams.n_parallel; i++) {
+            server_slot & slot = slots[i];
+
+            slot.id      = i;
+            slot.ctx_tgt = ctx_tgt;
+            slot.ctx_dft = ctx_dft;
+            slot.mem.init(ctx_tgt, ctx_dft);
+            slot.spec    = spec.get();
+            slot.n_ctx   = n_ctx_slot(wparams);
+
+            slot.mctx                   = mctx;
+            slot.prompt.tokens.has_mtmd = mctx != nullptr;
+
+            SLT_TRC(slot, "new slot, n_ctx = %d\n", slot.n_ctx);
+
+            slot.callback_on_release = [&qtasks](int id_slot) {
+                qtasks.pop_deferred_task(id_slot);
+            };
+
+            slot.callback_on_reset = [this, flush_stats](const server_slot & slot) {
+                flush_stats(slot);
+                // the next checkpoint's buffer, once an answer is done: with one slot nothing is generated then
+                ckpt_spare.prepare();
+                // the prompt cache's staging for this slot's next save (server_prompt_cache::stage_reserve)
+                if (prompt_cache && slot.task && slot.task->type == SERVER_TASK_TYPE_COMPLETION && !slot.task->is_child() &&
+                        slot.prompt.n_tokens() > 0 && !server_prompt_cache::sync_mode()) {
+                    prompt_cache->stage_reserve(
+                        llama_state_seq_get_size_ext(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE),
+                        slot.ctx_dft ? llama_state_seq_get_size_ext(slot.ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0);
+                }
+            };
+
+            slot.reset();
+        }
+
+        // the update_slots() logic will always submit a maximum of n_batch or n_parallel tokens
+        // note that n_batch can be > n_ctx (e.g. for non-causal attention models such as BERT where the KV cache is not used)
+        {
+            const int32_t n_batch = llama_n_batch(ctx_tgt);
+            const int32_t n_embd  = llama_model_n_embd_inp(model_tgt);
+            batch.init(ctx_tgt, std::max(n_batch, wparams.n_parallel), n_embd);
+        }
+
+        return true;
+    }
+
     void destroy() {
         spec.reset();
         spec_init.reset();
@@ -1741,91 +1851,13 @@ private:
             }
         }
 
-        worker0.slots.clear();
-
-        worker0.ctx_tgt_seq_rm_type = common_context_can_seq_rm(worker0.ctx_tgt);
-        if (worker0.ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_NO) {
-            SRV_WRN("%s", "speculative decoding not supported by this context\n");
-        }
-
-        if (worker0.ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL) {
-            SRV_TRC("%s", "speculative decoding will use checkpoints\n");
-        }
-
-        // setup worker0.slots
-        SRV_INF("initializing, n_slots = %d, n_ctx_slot = %d, kv_unified = '%s'\n",
-                params_base.n_parallel, n_ctx_slot(), params_base.kv_unified ? "true" : "false");
-
-        // initialize worker0.slots
-        for (int i = 0; i < params_base.n_parallel; i++) {
-            worker0.slots.emplace_back();
-        }
-
-        // try speculative decoding
-        if (worker0.ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_NO) {
-            try {
-                worker0.spec.reset(common_speculative_init(params_base.speculative, params_base.n_parallel));
-            } catch (const std::exception & e) {
-                SRV_ERR("failed to initialize speculative decoding context: %s\n", e.what());
-                if (params_base.speculative.has_synth()) {
-                    return false;
-                }
-            }
-        }
-
-        if (worker0.ctx_dft) {
-            worker0.ctx_dft_seq_rm_type = common_context_can_seq_rm(worker0.ctx_dft);
-        }
-
-        if (worker0.spec) {
-            SRV_TRC("%s", "speculative decoding context initialized\n");
-        } else {
-            worker0.spec_init.reset();
-            worker0.ctx_dft   = nullptr;
-            worker0.model_dft = nullptr;
-        }
-
-        if (!worker0.spec && params_base.speculative.has_synth()) {
-            SRV_ERR("%s", "synthetic acceptance requires an initialized speculative decoding context\n");
-            return false;
-        }
-
-        for (int i = 0; i < params_base.n_parallel; i++) {
-            server_slot & slot = worker0.slots[i];
-
-            slot.id      = i;
-            slot.ctx_tgt = worker0.ctx_tgt;
-            slot.ctx_dft = worker0.ctx_dft;
-            slot.mem.init(worker0.ctx_tgt, worker0.ctx_dft);
-            slot.spec    = worker0.spec.get();
-            slot.n_ctx   = n_ctx_slot();
-
-            slot.mctx                   = worker0.mctx;
-            slot.prompt.tokens.has_mtmd = worker0.mctx != nullptr;
-
-            SLT_TRC(slot, "new slot, n_ctx = %d\n", slot.n_ctx);
-
-            slot.callback_on_release = [this](int id_slot) {
-                queue_tasks.pop_deferred_task(id_slot);
-            };
-
-            slot.callback_on_reset = [this](const server_slot & slot) {
+        if (!worker0.init_slots(params_base, queue_tasks, [this](const server_slot & slot) {
                 // flush the generated token stats before reset()
                 if (slot.stats.n_gen > 0) {
                     metrics_on_prediction(slot);
                 }
-                // the next checkpoint's buffer, once an answer is done: with one slot nothing is generated then
-                worker0.ckpt_spare.prepare();
-                // the prompt cache's staging for this slot's next save (server_prompt_cache::stage_reserve)
-                if (worker0.prompt_cache && slot.task && slot.task->type == SERVER_TASK_TYPE_COMPLETION && !slot.task->is_child() &&
-                        slot.prompt.n_tokens() > 0 && !server_prompt_cache::sync_mode()) {
-                    worker0.prompt_cache->stage_reserve(
-                        llama_state_seq_get_size_ext(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE),
-                        slot.ctx_dft ? llama_state_seq_get_size_ext(slot.ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0);
-                }
-            };
-
-            slot.reset();
+            })) {
+            return false;
         }
 
         {
@@ -1853,14 +1885,6 @@ private:
             if (slots_n_diff) {
                 SRV_WRN("LLAMA_SERVER_SLOTS_N_DIFF = %d\n", slots_n_diff);
             }
-        }
-
-        // the update_slots() logic will always submit a maximum of n_batch or n_parallel tokens
-        // note that n_batch can be > n_ctx (e.g. for non-causal attention models such as BERT where the KV cache is not used)
-        {
-            const int32_t n_batch = llama_n_batch(worker0.ctx_tgt);
-            const int32_t n_embd  = llama_model_n_embd_inp(worker0.model_tgt);
-            worker0.batch.init(worker0.ctx_tgt, std::max(n_batch, params_base.n_parallel), n_embd);
         }
 
         // a model larger than RAM lives in the page cache: every MiB the prompt cache allocates evicts model pages
@@ -5438,17 +5462,6 @@ private:
         });
     }
 
-    // context size of a single slot, capped by --kv-unified-per-slot and by the training context of the model
-    int n_ctx_slot() const {
-        int res = llama_n_ctx_seq(worker0.ctx_tgt);
-
-        if (params_base.kv_unified_per_slot > 0) {
-            res = std::min(res, params_base.kv_unified_per_slot);
-        }
-
-        return std::min(res, llama_model_n_ctx_train(worker0.model_tgt));
-    }
-
     server_response_reader get_response_reader() {
         return server_response_reader(queue_tasks, queue_results, HTTP_POLLING_SECONDS);
     }
@@ -5642,7 +5655,7 @@ server_context_meta server_context::get_meta() const {
         /* has_inp_audio           */ impl->chat_params.allow_audio,
         /* has_inp_video           */ impl->chat_params.allow_video,
         /* json_ui_settings        */ impl->json_ui_settings,
-        /* slot_n_ctx              */ impl->n_ctx_slot(),
+        /* slot_n_ctx              */ impl->worker0.n_ctx_slot(impl->params_base),
         /* pooling_type            */ llama_pooling_type(impl->worker0.ctx_tgt),
 
         /* chat_params             */ impl->chat_params,
